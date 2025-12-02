@@ -21,15 +21,25 @@ inline void eltwise_unary_configure_addrmod();
 template <DataCopyType type, DstSync Dst, bool is_fp32_dest_acc_en, BroadcastType src_b_bcast_type = BroadcastType::NONE, bool unpack_to_dest = false>
 inline void _llk_math_eltwise_unary_datacopy_(const std::uint32_t dst_index, const std::uint32_t src_format, const std::uint32_t dst_format)
 {
+    if constexpr (type == A2D)
+    {
+        llk_san_math_operand_check(dst_format, llk_san_x);
+    }
+    else
+    {
+        llk_san_math_operand_check(llk_san_x, dst_format);
+    }
+    llk_san_operation<llk_san_op::EltwiseUnaryDatacopy>(type, src_b_bcast_type, dst_format);
+
     if (unpack_to_dest && is_32bit_input(src_format, dst_format))
     {
         math_unpack_to_dest_math_ready();
-        math::set_dst_write_addr<DstTileLayout::Default, DstTileShape::Tile32x32, true>(dst_index);
+        math::set_dst_write_addr<DstTileShape::Tile32x32, true>(dst_index);
         math::math_unpack_to_dest_tile_ready();
     }
     else
     {
-        math::set_dst_write_addr<DstTileLayout::Default, DstTileShape::Tile32x32>(dst_index);
+        math::set_dst_write_addr<DstTileShape::Tile32x32>(dst_index);
 
         if constexpr (type == A2D)
         {
@@ -205,6 +215,17 @@ inline void _llk_math_eltwise_unary_datacopy_init_(
     const std::uint32_t num_faces                                    = 4,
     const std::uint32_t dst_format                                   = 255)
 {
+    if constexpr (type == A2D)
+    {
+        llk_san_math_operand_check(dst_format, llk_san_x);
+    }
+    else
+    {
+        llk_san_math_operand_check(llk_san_x, dst_format);
+    }
+    llk_san_init<llk_san_op::EltwiseUnaryDatacopy>(type, src_b_bcast_type, dst_format);
+    llk_san_extended_state_mask(llk_san_cfg::Addrmod, llk_san_cfg::Mop, llk_san_cfg::DvalidDisable); // Counters are not tracked here for now
+
     eltwise_unary_configure_addrmod<type, src_b_bcast_type>();
 
     if constexpr (type == A2D)
@@ -336,7 +357,7 @@ inline void _llk_math_fast_tilize_block_(
 {
     // split dest and write the top faces in the first half and the bottom faces in the second half (or more precisely quarter, since dest sync half)
     // make life easier by lying to set_dst_write_addr that tile shape is 32x16 so correct stride is obtained for dst_index
-    math::set_dst_write_addr<DstTileLayout::Default, DstTileShape::Tile32x16>(dst_index);
+    math::set_dst_write_addr<DstTileShape::Tile32x16>(dst_index);
 
     for (uint i = 0; i < num_units; i++)
     {
@@ -410,7 +431,7 @@ inline void _llk_math_fast_tilize_block_(
             // offset to the bottom is the number of tiles that fit into the dest bank
             // since half size faces are specified, this gets into the correct position in the second half
             uint32_t bottom_face_offset = top_face_offset + (unpack_dst_format == (uint)DataFormat::Tf32 ? 4 : 8);
-            math::set_dst_write_addr<DstTileLayout::Default, DstTileShape::Tile32x16>(bottom_face_offset);
+            math::set_dst_write_addr<DstTileShape::Tile32x16>(bottom_face_offset);
             // srcA has the top 8 rows of the bottom faces (6 of them), copy them
             // inside mop:
             // for (uint j = 0; j < 6; j++)

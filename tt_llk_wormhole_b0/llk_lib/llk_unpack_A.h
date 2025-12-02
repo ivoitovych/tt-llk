@@ -167,22 +167,6 @@ inline void _llk_unpack_A_mop_config_(
     }
 }
 
-template <bool is_fp32_dest_acc_en, StochRndType stoch_rnd_mode = StochRndType::None, bool disable_src_zero_flag = false>
-inline void _llk_unpack_A_hw_configure_(
-    const std::uint32_t unpack_src_format,
-    const std::uint32_t unpack_dst_format,
-    const std::uint32_t face_r_dim                  = FACE_R_DIM,
-    const std::uint32_t within_face_16x16_transpose = 0,
-    const std::uint32_t num_faces                   = 4)
-{
-    constexpr bool is_row_pool  = false;
-    constexpr bool stoch_rnd_en = (stoch_rnd_mode == StochRndType::All);
-    constexpr bool fpu_srnd_en  = stoch_rnd_en || (stoch_rnd_mode == StochRndType::Fpu);
-    constexpr bool pack_srnd_en = stoch_rnd_en || (stoch_rnd_mode == StochRndType::Pack);
-    configure_unpack_AB<is_fp32_dest_acc_en, is_row_pool, fpu_srnd_en, pack_srnd_en, disable_src_zero_flag>(
-        unpack_src_format, unpack_src_format, unpack_dst_format, unpack_dst_format, face_r_dim, face_r_dim, within_face_16x16_transpose, num_faces, num_faces);
-}
-
 template <
     BroadcastType BType                          = BroadcastType::NONE,
     bool acc_to_dest                             = false,
@@ -196,6 +180,18 @@ inline void _llk_unpack_A_init_(
     const std::uint32_t unpack_src_format           = 0,
     const std::uint32_t unpack_dst_format           = 0)
 {
+    if constexpr (BType == BroadcastType::NONE)
+    {
+        llk_san_unpack_operand_check(llk_san_x, unpack_src_format, llk_san_x, unpack_dst_format, llk_san_x, face_r_dim, llk_san_x, num_faces, llk_san_x);
+    }
+    else
+    {
+        // If using broadcast UnpackA uses UNP_B... yeah i know...
+        llk_san_unpack_operand_check(llk_san_x, llk_san_x, unpack_src_format, llk_san_x, unpack_dst_format, llk_san_x, face_r_dim, llk_san_x, num_faces);
+    }
+    llk_san_init<llk_san_op::UnpackA>(BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, unpack_src_format, unpack_dst_format);
+    llk_san_extended_state_mask(llk_san_cfg::Transpose, llk_san_cfg::AdcXX, llk_san_cfg::Mop);
+
     // Set transpose register to prevent state pollution
     cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(within_face_16x16_transpose);
 
@@ -215,6 +211,17 @@ inline void _llk_unpack_A_(
     const std::uint32_t unpack_src_format          = 0,
     const std::uint32_t unpack_dst_format          = 0)
 {
+    if constexpr (BType == BroadcastType::NONE)
+    {
+        llk_san_unpack_operand_check(llk_san_x, unpack_src_format, llk_san_x, unpack_dst_format, llk_san_x, llk_san_x, llk_san_x, llk_san_x, llk_san_x);
+    }
+    else
+    {
+        // If using broadcast UnpackA uses UNP_B... yeah i know...
+        llk_san_unpack_operand_check(llk_san_x, llk_san_x, unpack_src_format, llk_san_x, unpack_dst_format, llk_san_x, llk_san_x, llk_san_x, llk_san_x);
+    }
+    llk_san_operation<llk_san_op::UnpackA>(BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, unpack_src_format, unpack_dst_format);
+
     // Clear z/w start counters
     TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
 
