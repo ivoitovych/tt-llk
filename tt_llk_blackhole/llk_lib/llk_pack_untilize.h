@@ -50,6 +50,8 @@ inline void _llk_pack_untilize_mop_config_(
 
     // For narrow row, the faces are stored in the first column of the tile, therefore requiring only one packer interface.
     const uint PACK_INTF_SEL = (narrow_row) ? p_pacr::SINGLE_INTF_ACTIVE : ((num_faces > 1) ? p_pacr::TWO_INTFS_ACTIVE : p_pacr::SINGLE_INTF_ACTIVE);
+    // MEGAROW concatenates face pairs horizontally (face 0+1 for top half, face 2+3 for bottom half)
+    const uint MEGAROW = (num_faces > 1) ? 1 : 0;
     /*
     When using DST_STRIDED_MODE, each packer interface has a stride of 16*block_size,
     where block_size is set to be the size of a row within face.
@@ -69,13 +71,13 @@ inline void _llk_pack_untilize_mop_config_(
         TT_OP_PACR(
             p_pacr::CFG_CTXT_0,
             p_pacr::NO_ROW_PAD_ZERO,
-            p_pacr::DST_ACCESS_STRIDED_MODE,
+            p_pacr::DST_ACCESS_NORMAL_MODE,  // Try NORMAL_MODE instead of STRIDED_MODE
             ADDR_MOD_0,
             p_pacr::ADDR_CNT_CTXT_0,
             0,
             PACK_INTF_SEL,
             0,
-            0,
+            MEGAROW,
             p_pacr::NO_CTXT_CTRL,
             0,
             0));
@@ -113,13 +115,13 @@ inline void _llk_pack_untilize_mop_config_(
     uint32_t last_loop_op = TT_OP_PACR(
         p_pacr::CFG_CTXT_0,
         p_pacr::NO_ROW_PAD_ZERO,
-        p_pacr::DST_ACCESS_STRIDED_MODE,
+        p_pacr::DST_ACCESS_NORMAL_MODE,  // Match the mode in inner loop
         ADDR_MOD_0,
         p_pacr::ADDR_CNT_CTXT_0,
         0,
         PACK_INTF_SEL,
         0,
-        0,
+        MEGAROW,
         p_pacr::NO_CTXT_CTRL,
         0,
         1);
@@ -138,7 +140,8 @@ template <
     std::uint32_t full_ct_dim    = block_ct_dim,
     bool diagonal                = false,
     bool narrow_row              = false,
-    std::uint32_t row_num_datums = TILE_C_DIM>
+    std::uint32_t row_num_datums = TILE_C_DIM,
+    bool is_fp32_dest_acc_en     = false>
 inline void _llk_pack_untilize_init_(
     const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format, const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4)
 {
@@ -195,7 +198,8 @@ template <
     bool diagonal                = false,
     bool narrow_row              = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
-    uint32_t tile_dst_ct_offset  = 0>
+    uint32_t tile_dst_ct_offset  = 0,
+    bool is_fp32_dest_acc_en     = false>
 inline void _llk_pack_untilize_(
     const std::uint32_t address,
     [[maybe_unused]] const std::uint32_t pack_dst_format,
