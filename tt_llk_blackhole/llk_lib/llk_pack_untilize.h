@@ -22,8 +22,10 @@ inline void _llk_pack_untilize_configure_addrmod_()
 {
     static_assert(!diagonal, "Diagonal not supported");
 
+    // y_src.incr = 0 because Blackhole uses MOP outer loop for rows
+    // Y is incremented via INCADCXY in end_ops after each row
     addr_mod_pack_t {
-        .y_src = {.incr = 0, .clr = 0},
+        .y_src = {.incr = 0, .clr = 0, .cr = 0},
     }
         .set(ADDR_MOD_0);
 }
@@ -67,11 +69,11 @@ inline void _llk_pack_untilize_mop_config_(
     ckernel::ckernel_template tmp(
         MOP_OUTER_LOOP,
         MOP_INNER_LOOP,
-        TT_OP_INCADCZW(p_setadc::PAC, 0, 0, 1, 0), // w cnt points to the next tile
+        TT_OP_INCADCZW(p_setadc::PAC, 0, 0, 1, 0), // w cnt points to the next tile (ch0 only)
         TT_OP_PACR(
             p_pacr::CFG_CTXT_0,
             p_pacr::NO_ROW_PAD_ZERO,
-            p_pacr::DST_ACCESS_NORMAL_MODE,  // Try NORMAL_MODE instead of STRIDED_MODE
+            p_pacr::DST_ACCESS_STRIDED_MODE,  // STRIDED_MODE required for correct multi-tile behavior
             ADDR_MOD_0,
             p_pacr::ADDR_CNT_CTXT_0,
             0,
@@ -91,16 +93,27 @@ inline void _llk_pack_untilize_mop_config_(
     */
     tmp.set_start_op(TT_OP_SETADC(p_setadc::PAC, p_setadc::CH_0, p_setadc::SET_W, (15 + tile_dst_offset) & 0xF));
 
-    const std::uint32_t replay_buf_len = 4;
+    // FIX: Update ALL 4 L1 addresses like Wormhole
+    // SEC0_REG1 (OUTPUT_ADDR+0): Face 0, SEC0_REG8 (OUTPUT_ADDR+1): Face 1
+    // SEC1_REG1 (OUTPUT_ADDR+2): Face 2, SEC1_REG8 (OUTPUT_ADDR+3): Face 3
+    const std::uint32_t replay_buf_len = 12;
     load_replay_buf(
         ckernel::packer::replay_buf_offset,
         replay_buf_len,
         []
         {
-            // Update L1 address
-            TTI_ADDDMAREG(0, p_gpr_pack::OUTPUT_ADDR, p_gpr_pack::OUTPUT_ADDR, p_gpr_pack::OUTPUT_ADDR_OFFSET);
+            // Update L1 addresses for all 4 packer sections
+            TTI_ADDDMAREG(0, p_gpr_pack::OUTPUT_ADDR + 0, p_gpr_pack::OUTPUT_ADDR + 0, p_gpr_pack::OUTPUT_ADDR_OFFSET);
+            TTI_ADDDMAREG(0, p_gpr_pack::OUTPUT_ADDR + 1, p_gpr_pack::OUTPUT_ADDR + 1, p_gpr_pack::OUTPUT_ADDR_OFFSET);
+            TTI_ADDDMAREG(0, p_gpr_pack::OUTPUT_ADDR + 2, p_gpr_pack::OUTPUT_ADDR + 2, p_gpr_pack::OUTPUT_ADDR_OFFSET);
+            TTI_ADDDMAREG(0, p_gpr_pack::OUTPUT_ADDR + 3, p_gpr_pack::OUTPUT_ADDR + 3, p_gpr_pack::OUTPUT_ADDR_OFFSET);
             TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
-            TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR, 0, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
+            TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR + 0, 0, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
+            TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR + 1, 0, THCON_SEC0_REG8_L1_Dest_addr_ADDR32);
+            TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR + 2, 0, THCON_SEC1_REG1_L1_Dest_addr_ADDR32);
+            TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR + 3, 0, THCON_SEC1_REG8_L1_Dest_addr_ADDR32);
+            TTI_NOP;
+            TTI_NOP;
             TTI_NOP;
         });
 
@@ -115,7 +128,7 @@ inline void _llk_pack_untilize_mop_config_(
     uint32_t last_loop_op = TT_OP_PACR(
         p_pacr::CFG_CTXT_0,
         p_pacr::NO_ROW_PAD_ZERO,
-        p_pacr::DST_ACCESS_NORMAL_MODE,  // Match the mode in inner loop
+        p_pacr::DST_ACCESS_STRIDED_MODE,  // Match the mode in inner loop
         ADDR_MOD_0,
         p_pacr::ADDR_CNT_CTXT_0,
         0,
@@ -161,11 +174,42 @@ inline void _llk_pack_untilize_init_(
     _llk_pack_untilize_mop_config_<block_ct_dim, full_ct_dim, diagonal>(face_r_dim, num_faces, narrow_row, row_num_datums, 0);
     tile_dst_offset_state = 0;
 
-    // Set CH0 Zstride = 2x16x16 faces, .z_src = {.incr = 1} jumps 2 faces
-    uint x_stride       = (uint)(pack_src_format & 0x3) == (uint)DataFormat::Float32 ? 4 : (uint)(pack_src_format & 0x3) == (uint)DataFormat::Float16 ? 2 : 1;
-    uint y_stride       = FACE_C_DIM * x_stride;
-    const uint z_stride = 2 * face_r_dim * y_stride;
-    cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Zstride_RMW>(z_stride);
+    // FIX: Configure all packer strides explicitly for untilize mode with TWO_INTFS_ACTIVE.
+    // set_packer_strides only sets channel 0's y_stride and z_stride, and x_stride is set to 0.
+    // For correct operation in TWO_INTFS_ACTIVE mode, we configure both channels with all strides.
+    {
+        uint x_stride = (uint)(pack_src_format & 0x3) == static_cast<uint>(DataFormat::Float32)   ? 4
+                        : (uint)(pack_src_format & 0x3) == static_cast<uint>(DataFormat::Float16) ? 2
+                                                                                                  : 1;
+        uint y_stride = FACE_C_DIM * x_stride;
+        const uint z_stride = 2 * FACE_R_DIM * y_stride;  // For untilize: z jumps 2 faces (face pairs)
+        const uint w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
+
+        // Channel 0: Set x_stride, y_stride, z_stride, w_stride
+        const uint xy_reg_0_value = x_stride | (y_stride << PCK0_ADDR_CTRL_XY_REG_0_Ystride_SHAMT);
+        TT_SETDMAREG(0, LOWER_HALFWORD(xy_reg_0_value), 0, LO_16(p_gpr_pack::TMP0));
+        TT_SETDMAREG(0, UPPER_HALFWORD(xy_reg_0_value), 0, HI_16(p_gpr_pack::TMP0));
+        const uint zw_reg_0_value = (z_stride << PCK0_ADDR_CTRL_ZW_REG_0_Zstride_SHAMT) | (w_stride << PCK0_ADDR_CTRL_ZW_REG_0_Wstride_SHAMT);
+        TT_SETDMAREG(0, LOWER_HALFWORD(zw_reg_0_value), 0, LO_16(p_gpr_pack::TMP1));
+        TT_SETDMAREG(0, UPPER_HALFWORD(zw_reg_0_value), 0, HI_16(p_gpr_pack::TMP1));
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+        TTI_WRCFG(p_gpr_pack::TMP0, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_XY_REG_0_Xstride_ADDR32);
+        TTI_WRCFG(p_gpr_pack::TMP1, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_ZW_REG_0_Zstride_ADDR32);
+        TTI_NOP;
+        TTI_NOP;
+
+        // Channel 1: Set x_stride, y_stride, z_stride (same as channel 0)
+        const uint xy_reg_1_value = x_stride | (y_stride << PCK0_ADDR_CTRL_XY_REG_1_Ystride_SHAMT);
+        TT_SETDMAREG(0, LOWER_HALFWORD(xy_reg_1_value), 0, LO_16(p_gpr_pack::TMP0));
+        TT_SETDMAREG(0, UPPER_HALFWORD(xy_reg_1_value), 0, HI_16(p_gpr_pack::TMP0));
+        TT_SETDMAREG(0, LOWER_HALFWORD((z_stride << PCK0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT)), 0, LO_16(p_gpr_pack::TMP1));
+        TT_SETDMAREG(0, UPPER_HALFWORD((z_stride << PCK0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT)), 0, HI_16(p_gpr_pack::TMP1));
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+        TTI_WRCFG(p_gpr_pack::TMP0, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_XY_REG_1_Xstride_ADDR32);
+        TTI_WRCFG(p_gpr_pack::TMP1, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_ZW_REG_1_Zstride_ADDR32);
+        TTI_NOP;
+        TTI_NOP;
+    }
 
     std::uint32_t output_addr_offset;
     if constexpr (narrow_row)
@@ -202,7 +246,7 @@ template <
     bool is_fp32_dest_acc_en     = false>
 inline void _llk_pack_untilize_(
     const std::uint32_t address,
-    [[maybe_unused]] const std::uint32_t pack_dst_format,
+    const std::uint32_t pack_dst_format,
     const std::uint32_t face_r_dim                          = FACE_R_DIM,
     const std::uint32_t num_faces                           = 4,
     [[maybe_unused]] const std::uint32_t tile_dst_rt_offset = 0)
@@ -215,8 +259,53 @@ inline void _llk_pack_untilize_(
     For input widths greater than 8 tiles, input is split into blocks of equal sizes,
     each block the size of block_ct_dim. This function is called for each block.
     */
-    // program_packer_untilized_destination<block_ct_dim, full_ct_dim, diagonal>(address, pack_dst_format);
-    program_packer_destination(address);
+    // FIX: Set up ALL 4 L1 destination addresses like Wormhole
+    // Wormhole divides output by rows (4 sections, 8 rows each):
+    // SEC0_REG1 (OUTPUT_ADDR+0): Rows 0-7
+    // SEC0_REG8 (OUTPUT_ADDR+1): Rows 8-15
+    // SEC1_REG1 (OUTPUT_ADDR+2): Rows 16-23
+    // SEC1_REG8 (OUTPUT_ADDR+3): Rows 24-31
+    //
+    // Wormhole offset calculation:
+    // block_size = SCALE_DATUM_SIZE(pack_dst_format, full_ct_dim * TILE_C_DIM * (TILE_R_DIM / 4))
+    // offset0 = 0
+    // offset1 = (1 * row_num_datums * block_size) / 16 / TILE_C_DIM
+    // offset2 = (2 * row_num_datums * block_size) / 16 / TILE_C_DIM
+    // offset3 = (3 * row_num_datums * block_size) / 16 / TILE_C_DIM
+
+    // block_size = 8 rows * full tile width * datum size, in bytes
+    const std::uint32_t block_size = SCALE_DATUM_SIZE(pack_dst_format, full_ct_dim * TILE_C_DIM * (TILE_R_DIM / 4));
+
+    // Calculate offsets exactly like Wormhole (divided by 16 for 16B alignment)
+    constexpr std::uint32_t offset0 = 0;
+    const std::uint32_t offset1 = (1 * row_num_datums * block_size) / 16 / TILE_C_DIM;
+    const std::uint32_t offset2 = (2 * row_num_datums * block_size) / 16 / TILE_C_DIM;
+    const std::uint32_t offset3 = (3 * row_num_datums * block_size) / 16 / TILE_C_DIM;
+
+    // Set up OUTPUT_ADDR+0 for SEC0_REG1 (face 0)
+    TT_SETDMAREG(0, LOWER_HALFWORD(address + offset0), 0, LO_16(p_gpr_pack::OUTPUT_ADDR + 0));
+    TT_SETDMAREG(0, UPPER_HALFWORD(address + offset0), 0, HI_16(p_gpr_pack::OUTPUT_ADDR + 0));
+
+    // Set up OUTPUT_ADDR+1 for SEC0_REG8 (face 1)
+    TT_SETDMAREG(0, LOWER_HALFWORD(address + offset1), 0, LO_16(p_gpr_pack::OUTPUT_ADDR + 1));
+    TT_SETDMAREG(0, UPPER_HALFWORD(address + offset1), 0, HI_16(p_gpr_pack::OUTPUT_ADDR + 1));
+
+    // Set up OUTPUT_ADDR+2 for SEC1_REG1 (face 2)
+    TT_SETDMAREG(0, LOWER_HALFWORD(address + offset2), 0, LO_16(p_gpr_pack::OUTPUT_ADDR + 2));
+    TT_SETDMAREG(0, UPPER_HALFWORD(address + offset2), 0, HI_16(p_gpr_pack::OUTPUT_ADDR + 2));
+
+    // Set up OUTPUT_ADDR+3 for SEC1_REG8 (face 3)
+    TT_SETDMAREG(0, LOWER_HALFWORD(address + offset3), 0, LO_16(p_gpr_pack::OUTPUT_ADDR + 3));
+    TT_SETDMAREG(0, UPPER_HALFWORD(address + offset3), 0, HI_16(p_gpr_pack::OUTPUT_ADDR + 3));
+
+    // Write all 4 L1 addresses to THCON registers
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON | p_stall::PACK);
+    TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR + 0, 0, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
+    TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR + 1, 0, THCON_SEC0_REG8_L1_Dest_addr_ADDR32);
+    TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR + 2, 0, THCON_SEC1_REG1_L1_Dest_addr_ADDR32);
+    TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR + 3, 0, THCON_SEC1_REG8_L1_Dest_addr_ADDR32);
+    TTI_DMANOP;
+
     const std::uint32_t num_faces_per_rdim_tile = (num_faces > 2) ? 2 : 1;
 
     TT_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0011); // reset ch0 zw counters
@@ -236,8 +325,11 @@ inline void _llk_pack_untilize_(
     {
         ckernel::ckernel_template::run();
 
-        TTI_INCADCZW(p_setadc::PAC, 0, 0, 0, 1);         // z cnt increments by 2xface_r_dimxFACE_C_DIM
-        TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b0010); // reset ch0_y counters
+        if (face < num_faces_per_rdim_tile - 1)
+        {
+            TTI_INCADCZW(p_setadc::PAC, 0, 0, 0, 1);         // z cnt increments by 2xface_r_dimxFACE_C_DIM
+            TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b0010); // reset ch0_y counters
+        }
     }
 
     TT_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101);                             // reset z counters
